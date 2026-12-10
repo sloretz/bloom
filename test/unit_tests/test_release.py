@@ -100,6 +100,30 @@ def test_resolve_push_url():
     assert (push_url, persist) == ('git@github.com:org/pkg-release.git', True)
     assert len(warnings) == 1
 
+    push_url, persist, warnings = resolve_push_url(
+        push_ssh=True,
+        release_repo_url='https://github.com/ros2-gbp/pkg-release.git',
+    )
+    assert (push_url, persist) == ('git@github.com:ros2-gbp/pkg-release.git', False)
+    assert warnings == []
+
+    push_url, persist, warnings = resolve_push_url(
+        track_push_url='https://github.com/old/pkg-release.git',
+        override_release_repository_url='https://github.com/sloretz/pkg-release.git',
+        push_ssh=True,
+        release_repo_url='https://github.com/ros2-gbp/pkg-release.git',
+    )
+    assert (push_url, persist) == ('git@github.com:sloretz/pkg-release.git', False)
+    assert len(warnings) == 1
+
+    push_url, persist, warnings = resolve_push_url(
+        track_push_url='https://github.com/fork/pkg-release.git',
+        push_ssh=True,
+        release_repo_url='https://github.com/ros2-gbp/pkg-release.git',
+    )
+    assert (push_url, persist) == ('git@github.com:fork/pkg-release.git', False)
+    assert warnings == []
+
 
 def test_apply_track_updates():
     original = {'tracks': {'lyrical': {'ros_distro': 'lyrical', 'release_repo_url': None}}}

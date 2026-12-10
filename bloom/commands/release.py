@@ -88,6 +88,10 @@ from bloom.logging import warning
 from bloom.packages import get_package_data
 from bloom.packages import get_ignored_packages
 
+from bloom.release_context import ReleaseContextError
+from bloom.release_context import git_url_to_ssh
+from bloom.release_context import resolve_release_context
+
 from bloom.rosdistro_api import get_distribution_file
 from bloom.rosdistro_api import get_index
 from bloom.rosdistro_api import get_most_recent
@@ -918,12 +922,19 @@ def resolve_push_url(
     track_push_url=None,
     override_release_repository_url=None,
     override_release_repository_push_url=None,
+    push_ssh=False,
+    release_repo_url=None,
 ):
     """
     Determine the remote push URL, whether to persist it, and warning messages.
 
     :returns: tuple ``(push_url, persist_in_track, warnings)``
     """
+    if override_release_repository_push_url is not None and push_ssh:
+        raise ReleaseContextError(
+            "Cannot specify both --override-release-repository-push-url and --push-ssh."
+        )
+
     warnings = []
     if override_release_repository_push_url is not None:
         if track_push_url is not None and track_push_url != override_release_repository_push_url:
@@ -932,6 +943,18 @@ def resolve_push_url(
                 "but is being overridden because the --override-release-repository-push-url option was used."
             )
         return override_release_repository_push_url, True, warnings
+
+    if push_ssh:
+        if override_release_repository_url is not None:
+            if track_push_url is not None:
+                warnings.append(
+                    "The 'Release Repository Push URL' is set in the track, "
+                    "but is being ignored because the --override-release-repository-url option was used."
+                )
+            base_url = override_release_repository_url
+        else:
+            base_url = track_push_url or release_repo_url
+        return git_url_to_ssh(base_url), False, warnings
 
     if override_release_repository_url is not None:
         if track_push_url is not None:
@@ -1102,7 +1125,8 @@ def check_for_patches_and_ignores(release_repo_path):
 
 def perform_release(
     repository, track, distro, new_track, interactive, pretend, pull_request_only,
-    override_release_repository_url, override_release_repository_push_url
+    override_release_repository_url, override_release_repository_push_url,
+    push_ssh=False
 ):
     # Import here to allow lazy evaluation of commands/git/__init__.py
     from bloom.commands.git.config import convert_old_bloom_conf
@@ -1110,6 +1134,7 @@ def perform_release(
     from bloom.commands.git.config import new as new_track_cmd
     release_repo = get_release_repo(repository, distro, override_release_repository_url)
     with change_directory(release_repo.get_path()):
+        release_repo_url = release_repo.get_url()
 
         def validate_repository_name(repository):
             return '/' not in repository
@@ -1164,7 +1189,7 @@ def perform_release(
             if len(tracks) == 0:
                 error("Release repository has no tracks.")
                 info("Manually clone the repository:")
-                info("  git clone {0}".format(release_repo.get_url()))
+                info("  git clone {0}".format(release_repo_url))
                 info("And then create a new track:")
                 info("  git-bloom-config new <track name>")
                 error("Run again after creating a track.", exit=True)
@@ -1178,9 +1203,9 @@ def perform_release(
         # Make sure the release repository and the upstream repository are different.
         track_dict = tracks_dict['tracks'][track]
         vcs_uri = track_dict.get('vcs_uri')
-        if vcs_uri == release_repo.get_url():
+        if vcs_uri == release_repo_url:
             warning("Your RELEASE repository, '{0}', is the same as your UPSTREAM repository, '{1}'."
-                    .format(release_repo.get_url(), vcs_uri))
+                    .format(release_repo_url, vcs_uri))
             warning("This is not recommended, normally you have separate RELEASE and UPSTREAM repositories.")
             if not maybe_continue('n', 'Are you sure you want continue'):
                 error("User quit.", exit=True)
@@ -1188,11 +1213,16 @@ def perform_release(
         if not pull_request_only:
             from bloom.commands.git.config import update_track
             updated_track = update_track(copy.deepcopy(track_dict))
-            push_url, persist_push_url, push_warnings = resolve_push_url(
-                track_push_url=updated_track.get('release_repo_url', None) or None,
-                override_release_repository_url=override_release_repository_url,
-                override_release_repository_push_url=override_release_repository_push_url,
-            )
+            try:
+                push_url, persist_push_url, push_warnings = resolve_push_url(
+                    track_push_url=updated_track.get('release_repo_url', None) or None,
+                    override_release_repository_url=override_release_repository_url,
+                    override_release_repository_push_url=override_release_repository_push_url,
+                    push_ssh=push_ssh,
+                    release_repo_url=release_repo_url,
+                )
+            except ReleaseContextError as exc:
+                error(str(exc), exit=True)
             updated_tracks_dict = apply_track_updates(
                 tracks_dict, track, updated_track,
                 persisted_push_url=push_url if persist_push_url else None,
@@ -1250,9 +1280,14 @@ def get_argument_parser():
     add('--override-release-repository-url', default=None,
         help="override the release repository url; "
              "the 'Release Repository Push URL' track configuration is ignored")
-    add('--override-release-repository-push-url', default=None,
+    push_group = parser.add_mutually_exclusive_group()
+    push_group.add_argument(
+        '--override-release-repository-push-url', default=None,
         help="override the 'Release Repository Push URL' track configuration; "
              "can be used in conjunction with --override-release-repository-url")
+    push_group.add_argument(
+        '--push-ssh', default=False, action='store_true',
+        help="ephemerally push to the release repository using its SSH URL without updating tracks.yaml")
     return parser
 
 _quiet = False
@@ -1262,12 +1297,17 @@ def main(sysargs=None):
     parser = get_argument_parser()
     parser = add_global_arguments(parser)
     args = parser.parse_args(sysargs)
-    if args.track is None:
-        args.track = args.ros_distro
     handle_global_arguments(args)
 
+    try:
+        context = resolve_release_context(args)
+    except ReleaseContextError as exc:
+        error(str(exc), exit=True)
+    except (KeyboardInterrupt, EOFError) as exc:
+        error("\nReceived '{0}', aborting.".format(type(exc).__name__), exit=True)
+
     if args.list_tracks:
-        list_tracks(args.repository, args.ros_distro, args.override_release_repository_url)
+        list_tracks(context.repository, context.ros_distro, context.override_release_repository_url)
         return
 
     if args.no_pull_request:
@@ -1277,13 +1317,14 @@ def main(sysargs=None):
         os.environ['BLOOM_NO_WEBBROWSER'] = '1'
 
     try:
-        os.environ['BLOOM_TRACK'] = args.track
+        os.environ['BLOOM_TRACK'] = context.track
         disable_git_clone(True)
         quiet_git_clone_warning(True)
-        perform_release(args.repository, args.track, args.ros_distro,
+        perform_release(context.repository, context.track, context.ros_distro,
                         args.new_track, not args.non_interactive, args.pretend,
                         args.pull_request_only,
-                        args.override_release_repository_url,
-                        args.override_release_repository_push_url)
+                        context.override_release_repository_url,
+                        context.override_release_repository_push_url,
+                        push_ssh=context.push_ssh)
     except (KeyboardInterrupt, EOFError) as exc:
         error("\nReceived '{0}', aborting.".format(type(exc).__name__))
