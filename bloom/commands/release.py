@@ -36,6 +36,7 @@ from __future__ import unicode_literals
 
 import argparse
 import atexit
+import copy
 import datetime
 import difflib
 import os
@@ -791,18 +792,12 @@ Increasing version of package(s) in repository `{repository}` to `{version}`:
         return gh.create_pull_request(base_info['org'], base_info['repo'], base_info['branch'],
                                       head_org, new_branch, title, body)
 
-_original_version = None
 
-
-def start_summary(track):
-    global _original_version
-    track_dict = get_tracks_dict_raw()['tracks'][track]
+def format_track_version(track_dict):
+    """Format the current released version from track metadata."""
     if 'last_version' not in track_dict or 'release_inc' not in track_dict:
-        _original_version = 'null'
-    else:
-        last_version = track_dict['last_version']  # Actually current version now
-        release_inc = track_dict['release_inc']
-        _original_version = "{0}-{1}".format(last_version, release_inc)
+        return 'null'
+    return "{0}-{1}".format(track_dict['last_version'], track_dict['release_inc'])
 
 
 def get_packages():
@@ -811,13 +806,32 @@ def get_packages():
     return packages
 
 
-def update_summary(track, repository, distro):
-    global _original_version
-    track_dict = get_tracks_dict_raw()['tracks'][track]
-    last_version = track_dict['last_version']  # Actually current version now
-    release_inc = track_dict['release_inc']
-    version = "{0}-{1}".format(last_version, release_inc)
-    summary_file = get_summary_file()
+def get_tool_versions():
+    return {
+        'bloom_v': bloom.__version__,
+        'catkin_pkg_v': catkin_pkg.__version__,
+        # Until https://github.com/ros-infrastructure/rosdistro/issues/16
+        'rosdistro_v': importlib_metadata.metadata("rosdistro").get("version"),
+        'rosdep_v': rosdep2.__version__,
+        'vcstools_v': vcstools.__version__.version,
+    }
+
+
+def format_release_summary(
+    repository,
+    distro,
+    version,
+    old_version,
+    package_names,
+    ignored_packages,
+    upstream_repo_url,
+    release_repo_url,
+    rosdistro_version,
+    tool_versions,
+    cmd,
+    date_str,
+):
+    """Format the release summary markdown written to README.md."""
     msg = """\
 ## {repository} ({distro}) - {version}
 
@@ -827,31 +841,20 @@ The packages in the `{repository}` repository were released into the \
 """.format(
         repository=repository,
         distro=distro,
-        date=get_rfc_2822_date(datetime.datetime.now()),
-        cmd=' '.join(sys.argv),
-        version=version
+        date=date_str,
+        cmd=cmd,
+        version=version,
     )
-    packages = [p.name for p in get_packages().values()]
-    if len(packages) > 1:
+    if len(package_names) > 1:
         msg += "These packages were released:\n"
-        for p in sorted(packages):
+        for p in sorted(package_names):
             msg += "- `{0}`\n".format(p)
     else:
-        package_name = packages[0]
-        msg += "The `{0}` package was released.\n".format(package_name)
-    ignored_packages = get_ignored_packages()
+        msg += "The `{0}` package was released.\n".format(package_names[0])
     if ignored_packages:
         msg += "\nThese packages were explicitly ignored:\n"
         for ip in ignored_packages:
             msg += "- `{0}`\n".format(ip)
-    summary_file = get_summary_file()
-    release_file = get_distribution_file(distro)
-    reps = release_file.repositories
-    distro_version = None
-    release_repo_url = 'unknown'
-    if repository in reps and reps[repository].release_repository is not None:
-        distro_version = reps[repository].release_repository.version
-        release_repo_url = reps[repository].release_repository.url
     msg += """
 Version of package(s) in repository `{repo}`:
 
@@ -870,151 +873,192 @@ Versions of tools used:
 - vcstools version: `{vcstools_v}`
 """.format(
         repo=repository,
+        upstream_repo_url=upstream_repo_url,
+        release_repo_url=release_repo_url,
+        rosdistro_pv=rosdistro_version or 'null',
+        old_pv=old_version,
+        new_pv=version,
+        **tool_versions
+    )
+    return msg
+
+
+def write_release_summary(track, repository, distro, old_version='null'):
+    track_dict = get_tracks_dict_raw()['tracks'][track]
+    version = format_track_version(track_dict)
+    package_names = [p.name for p in get_packages().values()]
+    ignored_packages = get_ignored_packages()
+    release_file = get_distribution_file(distro)
+    reps = release_file.repositories
+    distro_version = None
+    release_repo_url = 'unknown'
+    if repository in reps and reps[repository].release_repository is not None:
+        distro_version = reps[repository].release_repository.version
+        release_repo_url = reps[repository].release_repository.url
+    msg = format_release_summary(
+        repository=repository,
+        distro=distro,
+        version=version,
+        old_version=old_version,
+        package_names=package_names,
+        ignored_packages=ignored_packages,
         upstream_repo_url=track_dict['vcs_uri'],
         release_repo_url=release_repo_url,
-        rosdistro_pv=distro_version or 'null',
-        old_pv=_original_version,
-        new_pv=version,
-        bloom_v=bloom.__version__,
-        catkin_pkg_v=catkin_pkg.__version__,
-        # Until https://github.com/ros-infrastructure/rosdistro/issues/16
-        rosdistro_v=importlib_metadata.metadata("rosdistro").get("version"),
-        rosdep_v=rosdep2.__version__,
-        vcstools_v=vcstools.__version__.version
+        rosdistro_version=distro_version,
+        tool_versions=get_tool_versions(),
+        cmd=' '.join(sys.argv),
+        date_str=get_rfc_2822_date(datetime.datetime.now()),
     )
+    summary_file = get_summary_file()
     summary_file.write(msg)
+    commit_summary()
 
 
-def _perform_release(
-    repository, track, distro, new_track, interactive, pretend, tracks_dict,
-    override_release_repository_url, override_release_repository_push_url
+def resolve_push_url(
+    track_push_url=None,
+    override_release_repository_url=None,
+    override_release_repository_push_url=None,
 ):
-    # Import here to allow lazy evaluation of commands/git/__init__.py
-    from bloom.commands.git.config import update_track
-    # Ensure the track is complete
-    track_dict = tracks_dict['tracks'][track]
-    track_dict = update_track(track_dict)
-    tracks_dict['tracks'][track] = track_dict
-    # Set the release repositories' remote if given
-    release_repo_url = track_dict.get('release_repo_url', None)
+    """
+    Determine the remote push URL, whether to persist it, and warning messages.
+
+    :returns: tuple ``(push_url, persist_in_track, warnings)``
+    """
+    warnings = []
     if override_release_repository_push_url is not None:
-        if release_repo_url is not None and release_repo_url != override_release_repository_push_url:
-            warning("The 'Release Repository Push URL' is set in the track, "
-                    "but is being overridden because the --override-release-repository-push-url option was used.")
-        info(fmt("@{gf}@!==> @|") +
-             "Setting release repository remote url to '{0}'"
-             .format(override_release_repository_push_url))
-        cmd = 'git remote set-url origin ' + override_release_repository_push_url
-        info(fmt("@{bf}@!==> @|@!") + str(cmd))
-        try:
-            subprocess.check_call(cmd, shell=True)
-        except subprocess.CalledProcessError:
-            error("Setting the remote url failed, exiting.", exit=True)
-        # Permanently override the push url before writing the track dict
-        warning("The release repository push url is being set (permanently) to '{0}'"
-                .format(override_release_repository_push_url))
-        tracks_dict['release_repo_url'] = override_release_repository_push_url
-    elif override_release_repository_url is not None:
-        if release_repo_url is not None:
-            warning("The 'Release Repository Push URL' is set in the track, "
-                    "but is being ignored because the --override-release-repository-url option was used.")
-    elif release_repo_url is not None:
-        # We only get here if the release_repo_url is set and neither override option was set
-        info(fmt("@{gf}@!==> @|") +
-             "Setting release repository remote url to '{0}'"
-             .format(release_repo_url))
-        cmd = 'git remote set-url origin ' + release_repo_url
-        info(fmt("@{bf}@!==> @|@!") + str(cmd))
-        try:
-            subprocess.check_call(cmd, shell=True)
-        except subprocess.CalledProcessError:
-            error("Setting the remote url failed, exiting.", exit=True)
-    # Check for push permissions
+        if track_push_url is not None and track_push_url != override_release_repository_push_url:
+            warnings.append(
+                "The 'Release Repository Push URL' is set in the track, "
+                "but is being overridden because the --override-release-repository-push-url option was used."
+            )
+        return override_release_repository_push_url, True, warnings
+
+    if override_release_repository_url is not None:
+        if track_push_url is not None:
+            warnings.append(
+                "The 'Release Repository Push URL' is set in the track, "
+                "but is being ignored because the --override-release-repository-url option was used."
+            )
+        return None, False, warnings
+
+    if track_push_url is not None:
+        return track_push_url, False, warnings
+
+    return None, False, warnings
+
+
+def apply_track_updates(tracks_dict, track, updated_track_dict, persisted_push_url=None):
+    """Return a copy of ``tracks_dict`` with track updates applied."""
+    updated = copy.deepcopy(tracks_dict)
+    updated['tracks'][track] = updated_track_dict
+    if persisted_push_url is not None:
+        updated['release_repo_url'] = persisted_push_url
+    return updated
+
+
+def build_push_command(push_args, pretend=False, force=False):
+    """Build a ``git push`` argument list."""
+    cmd = ['git', 'push'] + list(push_args)
+    if pretend:
+        cmd.append('--dry-run')
+    if force:
+        cmd.append('--force')
+    return cmd
+
+
+def set_remote_url(url, remote='origin'):
+    info(fmt("@{gf}@!==> @|") +
+         "Setting release repository remote url to '{0}'".format(url))
+    cmd = ['git', 'remote', 'set-url', remote, url]
+    info(fmt("@{bf}@!==> @|@!") + ' '.join(cmd))
     try:
-        info(fmt(
-            "@{gf}@!==> @|Testing for push permission on release repository"
-        ))
-        cmd = 'git remote -v'
-        info(fmt("@{bf}@!==> @|@!") + str(cmd))
-        subprocess.check_call(cmd, shell=True)
+        subprocess.check_call(cmd)
+    except subprocess.CalledProcessError:
+        error("Setting the remote url failed, exiting.", exit=True)
+
+
+def verify_push_access(remote='origin', branch=BLOOM_CONFIG_BRANCH):
+    try:
+        info(fmt("@{gf}@!==> @|Testing for push permission on release repository"))
+        cmd = ['git', 'remote', '-v']
+        info(fmt("@{bf}@!==> @|@!") + ' '.join(cmd))
+        subprocess.check_call(cmd)
         # Dry run will authenticate, but not push
-        cmd = 'git push origin {0} --dry-run'.format(BLOOM_CONFIG_BRANCH)
-        info(fmt("@{bf}@!==> @|@!") + str(cmd))
-        subprocess.check_call(cmd, shell=True)
+        cmd = ['git', 'push', remote, branch, '--dry-run']
+        info(fmt("@{bf}@!==> @|@!") + ' '.join(cmd))
+        subprocess.check_call(cmd)
     except subprocess.CalledProcessError:
         error("Cannot push to remote release repository.\n"
               "Hint: If you just typed in your username/password and you have two-factor authentication,"
               "see:\n  http://wiki.ros.org/bloom/Tutorials/GithubManualAuthorization", exit=True)
-    # Write the track config before releasing
-    write_tracks_dict_raw(tracks_dict)
-    # Run the release
-    info(fmt("@{gf}@!==> @|") +
-         "Releasing '{0}' using release track '{1}'"
-         .format(repository, track))
-    cmd = 'git-bloom-release ' + str(track)
+
+
+def run_git_bloom_release(track, pretend=False):
+    cmd = ['git-bloom-release', str(track)]
     if pretend:
-        cmd += ' --pretend'
-    info(fmt("@{bf}@!==> @|@!" + str(cmd)))
+        cmd.append('--pretend')
+    info(fmt("@{bf}@!==> @|@!" + ' '.join(cmd)))
     try:
-        subprocess.check_call(cmd, shell=True)
+        subprocess.check_call(cmd)
     except subprocess.CalledProcessError:
         error("Release failed, exiting.", exit=True)
+
+
+def confirm_push():
+    cmd = ['git', 'remote', '-v']
+    info(fmt("@{bf}@!==> @|@!") + ' '.join(cmd))
+    subprocess.check_call(cmd)
+    info("Releasing complete, push to release repository?")
+    if not maybe_continue():
+        error("User answered no to continue prompt, aborting.", exit=True)
+
+
+def push_with_force_prompt(push_args, target_label, pretend=False):
+    cmd = build_push_command(push_args, pretend=pretend)
+    info(fmt("@{bf}@!==> @|@!" + ' '.join(cmd)))
+    try:
+        subprocess.check_call(cmd)
+    except subprocess.CalledProcessError:
+        error("Pushing changes failed, would you like to add '--force' to '{0}'?"
+              .format(' '.join(cmd)))
+        if not maybe_continue():
+            error("Pushing {0} failed, exiting.".format(target_label), exit=True)
+        cmd = build_push_command(push_args, pretend=pretend, force=True)
+        info(fmt("@{bf}@!==> @|@!" + ' '.join(cmd)))
+        try:
+            subprocess.check_call(cmd)
+        except subprocess.CalledProcessError:
+            error("Pushing {0} failed, exiting.".format(target_label), exit=True)
+
+
+def _perform_release(
+    repository, track, distro, interactive, pretend, tracks_dict,
+    old_version='null', push_url=None, persist_push_url=False, push_warnings=()
+):
+    for msg in push_warnings:
+        warning(msg)
+    if push_url is not None:
+        set_remote_url(push_url)
+        if persist_push_url:
+            warning("The release repository push url is being set (permanently) to '{0}'"
+                    .format(push_url))
+    verify_push_access('origin', BLOOM_CONFIG_BRANCH)
+    write_tracks_dict_raw(tracks_dict)
+    info(fmt("@{gf}@!==> @|") +
+         "Releasing '{0}' using release track '{1}'".format(repository, track))
+    run_git_bloom_release(track, pretend=pretend)
     info(fmt(_success) +
-         "Released '{0}' using release track '{1}' successfully"
-         .format(repository, track))
-    # Commit the summary
-    update_summary(track, repository, distro)
-    commit_summary()
-    # Check for pushing
+         "Released '{0}' using release track '{1}' successfully".format(repository, track))
+    write_release_summary(track, repository, distro, old_version=old_version)
     if interactive:
-        cmd = 'git remote -v'
-        info(fmt("@{bf}@!==> @|@!") + str(cmd))
-        subprocess.check_call(cmd, shell=True)
-        info("Releasing complete, push to release repository?")
-        if not maybe_continue():
-            error("User answered no to continue prompt, aborting.",
-                  exit=True)
-    # Push changes to the repository
+        confirm_push()
     info(fmt("@{gf}@!==> @|") +
-         "Pushing changes to release repository for '{0}'"
-         .format(repository))
-    cmd = 'git push --all'
-    if pretend:
-        cmd += ' --dry-run'
-    info(fmt("@{bf}@!==> @|@!" + str(cmd)))
-    try:
-        subprocess.check_call(cmd, shell=True)
-    except subprocess.CalledProcessError:
-        error("Pushing changes failed, would you like to add '--force' to 'git push --all'?")
-        if not maybe_continue():
-            error("Pushing changes failed, exiting.", exit=True)
-        cmd += ' --force'
-        info(fmt("@{bf}@!==> @|@!" + str(cmd)))
-        try:
-            subprocess.check_call(cmd, shell=True)
-        except subprocess.CalledProcessError:
-            error("Pushing changes failed, exiting.", exit=True)
+         "Pushing changes to release repository for '{0}'".format(repository))
+    push_with_force_prompt(['--all'], 'changes', pretend=pretend)
     info(fmt(_success) + "Pushed changes successfully")
-    # Push tags to the repository
     info(fmt("@{gf}@!==> @|") +
-         "Pushing tags to release repository for '{0}'"
-         .format(repository))
-    cmd = 'git push --tags'
-    if pretend:
-        cmd += ' --dry-run'
-    info(fmt("@{bf}@!==> @|@!" + str(cmd)))
-    try:
-        subprocess.check_call(cmd, shell=True)
-    except subprocess.CalledProcessError:
-        error("Pushing changes failed, would you like to add '--force' to 'git push --tags'?")
-        if not maybe_continue():
-            error("Pushing tags failed, exiting.", exit=True)
-        cmd += ' --force'
-        info(fmt("@{bf}@!==> @|@!" + str(cmd)))
-        try:
-            subprocess.check_call(cmd, shell=True)
-        except subprocess.CalledProcessError:
-            error("Pushing tags failed, exiting.", exit=True)
+         "Pushing tags to release repository for '{0}'".format(repository))
+    push_with_force_prompt(['--tags'], 'tags', pretend=pretend)
     info(fmt(_success) + "Pushed tags successfully")
 
 
@@ -1140,11 +1184,25 @@ def perform_release(
             warning("This is not recommended, normally you have separate RELEASE and UPSTREAM repositories.")
             if not maybe_continue('n', 'Are you sure you want continue'):
                 error("User quit.", exit=True)
-        start_summary(track)
+        old_version = format_track_version(track_dict)
         if not pull_request_only:
+            from bloom.commands.git.config import update_track
+            updated_track = update_track(copy.deepcopy(track_dict))
+            push_url, persist_push_url, push_warnings = resolve_push_url(
+                track_push_url=updated_track.get('release_repo_url', None) or None,
+                override_release_repository_url=override_release_repository_url,
+                override_release_repository_push_url=override_release_repository_push_url,
+            )
+            updated_tracks_dict = apply_track_updates(
+                tracks_dict, track, updated_track,
+                persisted_push_url=push_url if persist_push_url else None,
+            )
             _perform_release(
-                repository, track, distro, new_track, interactive, pretend, tracks_dict,
-                override_release_repository_url, override_release_repository_push_url
+                repository, track, distro, interactive, pretend, updated_tracks_dict,
+                old_version=old_version,
+                push_url=push_url,
+                persist_push_url=persist_push_url,
+                push_warnings=push_warnings,
             )
         if 'BLOOM_NO_ROSDISTRO_PULL_REQUEST' not in os.environ and not pretend:
             # Propose github pull request
