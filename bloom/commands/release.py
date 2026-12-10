@@ -1260,7 +1260,8 @@ def perform_release(
 def get_argument_parser():
     parser = argparse.ArgumentParser(description="Releases a repository which already exists in the ROS distro file.")
     add = parser.add_argument
-    add('repository', help="repository to run bloom on")
+    add('repository', nargs='?', default=None,
+        help="repository to run bloom on (inferred from current git repo's origin if omitted)")
     add('--list-tracks', '-l', action='store_true', default=False,
         help="list available tracks for repository")
     add('--track', '-t', required=False, help="track to run; defaults to rosdistro name")
@@ -1305,6 +1306,11 @@ def main(sysargs=None):
         error(str(exc), exit=True)
     except (KeyboardInterrupt, EOFError) as exc:
         error("\nReceived '{0}', aborting.".format(type(exc).__name__), exit=True)
+
+    if context.origin_url is not None:
+        info(fmt("@{gf}@!==> @|") +
+             "Inferred repository '{0}' from git origin '{1}'."
+             .format(context.repository, context.origin_url))
 
     if args.list_tracks:
         list_tracks(context.repository, context.ros_distro, context.override_release_repository_url)

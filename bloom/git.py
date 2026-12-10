@@ -735,3 +735,23 @@ def get_remotes(directory=None):
     cmd = "git remote -v"
     output = check_output(cmd, shell=True, cwd=root, stderr=PIPE)
     return list(set([x.split()[0].strip() for x in output.splitlines() if x.strip()]))
+
+
+def get_remote_url(remote='origin', directory=None):
+    """
+    Returns the fetch URL for the given git remote, or None if unavailable.
+
+    :param remote: name of the git remote (defaults to 'origin')
+    :param directory: directory inside the git repository (defaults to cwd)
+    :returns: remote URL string, or None if not in a git repo or remote is missing
+    """
+    root = get_root(directory)
+    if root is None:
+        return None
+    cmd = ['git', 'remote', 'get-url', remote]
+    try:
+        output = check_output(cmd, shell=False, cwd=root, stderr=PIPE)
+    except CalledProcessError:
+        return None
+    url = output.strip()
+    return url or None
